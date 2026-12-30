@@ -1159,6 +1159,11 @@ def policy_loss_function(
         "tis", "ois", "tis_clipfrac" are included when the respective features
         are enabled.
     """
+    if getattr(args, "use_npo", False):
+        from .npo_loss import npo_policy_loss_function
+
+        return npo_policy_loss_function(args, batch, logits, sum_of_sample_mean)
+
     pg_loss_type = get_pg_loss_type(args)
     use_score_centering = getattr(args, "use_score_centering", False)
     advantages = torch.cat(batch["advantages"], dim=0)

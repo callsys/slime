@@ -1209,7 +1209,9 @@ class QueueReader(DataSource):
                 rows = sample.get_rollout_routed_experts_length()
                 if rows != len(sample.tokens) - 1:
                     mismatches.append((sample.index, "routes", rows, len(sample.tokens) - 1))
-            if getattr(self.args, "use_score_centering", False) and getattr(self.args, "rollout_top_p", 1) >= 1:
+            from slime.utils.score_centering import needs_sampler_topk
+
+            if needs_sampler_topk(self.args) and getattr(self.args, "rollout_top_p", 1) >= 1:
                 for name in ("rollout_topk_token_ids", "rollout_topk_log_probs"):
                     value = getattr(sample, name)
                     rows = len(value) if value is not None else 0

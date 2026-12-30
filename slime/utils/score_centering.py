@@ -53,42 +53,55 @@ def score_centering_correction(train_head_logp, sampler_head_logp, *, mode="none
     return (residual * train_head_logp).sum(-1), q_mass, p_mass
 
 
+def needs_sampler_topk(args) -> bool:
+    """Whether training requires per-token sampler distribution capture (Score Centering or NPO)."""
+    return bool(getattr(args, "use_score_centering", False) or getattr(args, "use_npo", False))
+
+
+def get_sampler_topk(args) -> int:
+    """Configured top-k width for sampler head capture."""
+    if getattr(args, "use_npo", False):
+        return int(getattr(args, "npo_top_k", 128))
+    return int(getattr(args, "score_centering_top_k", 128))
+
+
 def score_centering_request(args, sampling_params):
     """Extra SGLang /generate fields; validate the actual request's distribution."""
-    if not getattr(args, "use_score_centering", False):
+    if not needs_sampler_topk(args):
         return {}
+    label = "NPO" if getattr(args, "use_npo", False) else "Score centering"
     # SGLang's omitted-temperature default can differ from the trainer's.
     temperature = sampling_params.setdefault("temperature", args.rollout_temperature)
     if not math.isfinite(temperature) or temperature <= 0:
-        raise ValueError("Score centering requires stochastic sampling (temperature > 0).")
+        raise ValueError(f"{label} requires stochastic sampling (temperature > 0).")
     if temperature != args.rollout_temperature:
-        raise ValueError("Score centering requires the configured rollout temperature on every training request.")
+        raise ValueError(f"{label} requires the configured rollout temperature on every training request.")
     top_p = sampling_params.setdefault("top_p", getattr(args, "rollout_top_p", 1.0))
     if not 0 < top_p <= 1 or top_p != getattr(args, "rollout_top_p", 1.0):
-        raise ValueError("Score centering requires the configured rollout top_p in (0, 1] on every request.")
+        raise ValueError(f"{label} requires the configured rollout top_p in (0, 1] on every request.")
     if (temperature != 1 or top_p < 1) and os.environ.get("SGLANG_RETURN_ORIGINAL_LOGPROB", "").lower() in (
         "1",
         "true",
     ):
         raise ValueError(
-            "Score centering requires temperature-scaled, post-truncation sampler logprobs; "
+            f"{label} requires temperature-scaled, post-truncation sampler logprobs; "
             "unset SGLANG_RETURN_ORIGINAL_LOGPROB."
         )
     for key, default in (("top_k", -1), ("min_p", 0.0)):
         if sampling_params.get(key, default) != default:
-            raise ValueError(f"Score centering requires {key}={default}; only top-p truncation is supported.")
+            raise ValueError(f"{label} requires {key}={default}; only top-p truncation is supported.")
     for key, default in (("repetition_penalty", 1.0), ("presence_penalty", 0.0), ("frequency_penalty", 0.0)):
         if sampling_params.get(key, default) != default:
-            raise ValueError(f"Score centering requires {key}={default}.")
+            raise ValueError(f"{label} requires {key}={default}.")
     for key in ("json_schema", "regex", "ebnf", "structural_tag", "logit_bias"):
         if sampling_params.get(key):
-            raise ValueError(f"Score centering does not support constrained sampling ({key}).")
+            raise ValueError(f"{label} does not support constrained sampling ({key}).")
     if top_p < 1:
         sampling_params.setdefault("custom_params", {}).update(
             return_top_p_token_ids=True, return_top_p_log_probs=True
         )
         return {"return_logprob": True}
-    return {"return_logprob": True, "top_logprobs_num": args.score_centering_top_k}
+    return {"return_logprob": True, "top_logprobs_num": get_sampler_topk(args)}
 
 
 def validate_score_centering_args(args):

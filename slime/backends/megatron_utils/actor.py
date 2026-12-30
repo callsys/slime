@@ -24,6 +24,12 @@ from slime.utils.distributed_utils import get_gloo_group
 from slime.utils.memory_utils import clear_memory, print_memory, reset_cuda_stack_size
 from slime.utils.misc import Box
 from slime.utils.model_config import load_hf_config
+from slime.utils.npo import anchor_weights as npo_anchor_weights
+from slime.utils.npo import init_slow_average as npo_init_slow_average
+from slime.utils.npo import load_slow_average as npo_load_slow_average
+from slime.utils.npo import save_slow_average as npo_save_slow_average
+from slime.utils.npo import update_slow_average as npo_update_slow_average
+from slime.utils.npo import validate_no_dropout as npo_validate_no_dropout
 from slime.utils.reloadable_process_group import (
     destroy_process_groups,
     monkey_patch_torch_dist,
@@ -52,6 +58,7 @@ from .loss import (
     get_values,
 )
 from .model import forward_only, initialize_model_and_optimizer, save, train
+from .npo_loss import get_npo_anchor_stats
 from .update_weight import create_weight_updater
 from .update_weight.common import named_params_and_buffers
 
@@ -130,6 +137,19 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         self._active_model_tag: str | None = "actor"
         self.weights_backuper.backup("actor")
+
+        self._npo_slow_average: dict[str, torch.Tensor] | None = None
+        if getattr(self.args, "use_npo", False):
+            npo_validate_no_dropout(self.model)
+            param_source = lambda: named_params_and_buffers(self.args, self.model)  # noqa: E731
+            loaded_slow = None
+            if self.args.load is not None and not getattr(self.args, "finetune", False):
+                from .model import get_load_checkpoint_path_by_args
+
+                ckpt_dir = get_load_checkpoint_path_by_args(self.args)
+                if ckpt_dir:
+                    loaded_slow = npo_load_slow_average(param_source, ckpt_dir, dist.get_rank())
+            self._npo_slow_average = loaded_slow if loaded_slow is not None else npo_init_slow_average(param_source)
 
         if with_ref:
             self.load_other_checkpoint("ref", args.ref_load)
@@ -485,6 +505,24 @@ class MegatronTrainRayActor(TrainRayActor):
                     )
 
                 self._switch_model("actor")
+                if getattr(self.args, "use_npo", False):
+                    assert self._npo_slow_average is not None
+                    param_source = lambda: named_params_and_buffers(self.args, self.model)  # noqa: E731
+                    with timer("npo_anchor_forward"), npo_anchor_weights(
+                        param_source, self._npo_slow_average, self.args.npo_alpha
+                    ):
+                        rollout_data.update(
+                            forward_only(
+                                get_npo_anchor_stats,
+                                self.args,
+                                self.model,
+                                data_iterator,
+                                num_microbatches,
+                                store_prefix="",
+                                use_rollout_top_p_replay=False,
+                                extra_batch_keys=("rollout_topk_token_ids", "rollout_topk_log_probs"),
+                            )
+                        )
                 can_reuse_log_probs_in_loss = (
                     len(num_microbatches) == 1
                     and self.args.loss_type == "policy_loss"
@@ -497,8 +535,10 @@ class MegatronTrainRayActor(TrainRayActor):
                     and self.args.advantage_estimator != "gspo"
                 )
                 if (
-                    not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
-                ) and not can_reuse_log_probs_in_loss:
+                    not getattr(self.args, "use_npo", False)
+                    and (not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics)
+                    and not can_reuse_log_probs_in_loss
+                ):
                     if self.args.use_routing_replay:
                         if self.args.use_rollout_routing_replay:
                             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
@@ -552,6 +592,13 @@ class MegatronTrainRayActor(TrainRayActor):
             capture_log_probs = self.args.save_debug_train_data is not None and "log_probs" not in rollout_data
             if capture_log_probs:
                 enable_log_prob_capture()
+            on_optimizer_step = None
+            if getattr(self.args, "use_npo", False):
+                assert self._npo_slow_average is not None
+                param_source = lambda: named_params_and_buffers(self.args, self.model)  # noqa: E731
+                on_optimizer_step = lambda: npo_update_slow_average(  # noqa: E731
+                    param_source, self._npo_slow_average, self.args.npo_beta
+                )
             with timer("actor_train"):
                 train(
                     rollout_id,
@@ -561,6 +608,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     data_iterator,
                     num_microbatches,
                     global_batch_sizes,
+                    on_optimizer_step=on_optimizer_step,
                 )
             if capture_log_probs:
                 captured = drain_captured_log_probs()
@@ -611,6 +659,10 @@ class MegatronTrainRayActor(TrainRayActor):
             from megatron.training.async_utils import maybe_finalize_async_save
 
             maybe_finalize_async_save(blocking=True)
+
+        if self.role == "actor" and self._npo_slow_average is not None and self.args.save is not None:
+            ckpt_dir = os.path.join(self.args.save, f"iter_{rollout_id:07d}")
+            npo_save_slow_average(self._npo_slow_average, ckpt_dir, dist.get_rank())
 
         save(rollout_id, self.model, self.optimizer, self.opt_param_scheduler)
 

@@ -52,8 +52,15 @@ class SampleCodec:
                     routes, self.args, sample_index=sample.index, expected_rows=max(0, len(sample.tokens) - 1)
                 )
                 validated.add("rollout_routed_experts")
-        if getattr(self.args, "use_score_centering", False):
-            from slime.utils.score_centering import SAMPLER_TOPK_FIELDS, validate_sampler_top_p, validate_sampler_topk
+        from slime.utils.score_centering import (
+            SAMPLER_TOPK_FIELDS,
+            get_sampler_topk,
+            needs_sampler_topk,
+            validate_sampler_top_p,
+            validate_sampler_topk,
+        )
+
+        if needs_sampler_topk(self.args):
 
             top_p = getattr(self.args, "rollout_top_p", 1.0) < 1
             fields = (
@@ -81,7 +88,7 @@ class SampleCodec:
                     loss_mask=sample.loss_mask,
                 )
             else:
-                validate_sampler_topk(sample, self.args.score_centering_top_k)
+                validate_sampler_topk(sample, get_sampler_topk(self.args))
             validated.update(fields)
         return validated
 

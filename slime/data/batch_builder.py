@@ -75,6 +75,9 @@ class BatchBuilder:
                 "use_rollout_routing_replay",
             )
         }
+        if getattr(self.args, "use_npo", False):
+            configuration["use_npo"] = True
+            configuration["npo_top_k"] = getattr(self.args, "npo_top_k", 128)
         identity = {
             "version": 1,
             "raw_digest": self.raw_ref.manifest.digest,
@@ -336,12 +339,18 @@ class BatchBuilder:
         if samples[0].rollout_log_probs is not None:
             train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
 
-        if getattr(self.args, "use_score_centering", False):
-            from slime.utils.score_centering import validate_sampler_top_p, validate_sampler_topk
+        from slime.utils.score_centering import (
+            get_sampler_topk,
+            needs_sampler_topk,
+            validate_sampler_top_p,
+            validate_sampler_topk,
+        )
+
+        if needs_sampler_topk(self.args):
 
             for sample in samples:
                 if sample.rollout_log_probs is None or len(sample.rollout_log_probs) != sample.response_length:
-                    raise ValueError("Score centering requires sampler logprobs for every response token.")
+                    raise ValueError("Sampler top-k training requires sampler logprobs for every response token.")
                 if self.args.rollout_top_p < 1:
                     if sample.response_length == 0 and sample.rollout_top_p_token_ids is None:
                         sample.rollout_top_p_token_ids = torch.empty(0, dtype=torch.int32)
@@ -357,7 +366,7 @@ class BatchBuilder:
                         sample.rollout_log_probs,
                     )
                 else:
-                    validate_sampler_topk(sample, self.args.score_centering_top_k)
+                    validate_sampler_topk(sample, get_sampler_topk(self.args))
             if self.args.rollout_top_p < 1:
                 train_data["rollout_top_p_log_probs"] = [sample.rollout_top_p_log_probs for sample in samples]
             else:

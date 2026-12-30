@@ -375,6 +375,7 @@ def forward_only(
     num_microbatches: Sequence[int],
     store_prefix: str = "",
     use_rollout_top_p_replay: bool = False,
+    extra_batch_keys: Sequence[str] = (),
 ) -> dict[str, list[torch.Tensor]]:
     """Run forward passes only and collect non-loss outputs (e.g., logprobs).
 
@@ -412,6 +413,7 @@ def forward_only(
         "multimodal_train_inputs",
         "total_lengths",
         "response_lengths",
+        *extra_batch_keys,
     ]
     if use_rollout_top_p_replay:
         batch_keys = _with_rollout_top_p_token_keys(args, batch_keys)
@@ -464,6 +466,8 @@ def forward_only(
             "response_lengths": response_lengths,
             "with_entropy": args.use_rollout_entropy,
         }
+        for key in extra_batch_keys:
+            output_kwargs[key] = batch[key]
         if use_rollout_top_p_replay:
             output_kwargs.update(get_rollout_top_p_logprob_kwargs(args, batch))
 
@@ -542,6 +546,7 @@ def train_one_step(
     num_microbatches: int,
     step_global_batch_size: int,
     microbatch_pbar=None,
+    on_optimizer_step: Callable[[], None] | None = None,
 ) -> tuple[dict[str, float], float]:
     """Execute a single pipeline-parallel training step.
 
@@ -619,6 +624,10 @@ def train_one_step(
                     "rollout_topk_token_ids",
                     "rollout_topk_log_probs",
                     "rollout_top_p_log_probs",
+                    "npo_anchor_log_probs",
+                    "npo_anchor_kl",
+                    "npo_anchor_head_log_probs",
+                    "npo_anchor_tail_log_prob",
                     "teacher_log_probs",
                     "rollout_mask_sums",
                     # Only present when dumping train debug data; lets the loss
@@ -710,6 +719,11 @@ def train_one_step(
         assert update_successful
         opt_param_scheduler.step(increment=step_global_batch_size)
 
+        if on_optimizer_step is not None:
+            grad_norm_val = grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
+            if grad_norm_val is None or math.isfinite(grad_norm_val):
+                on_optimizer_step()
+
     if isinstance(grad_norm, torch.Tensor):
         grad_norm = grad_norm.item()
 
@@ -743,6 +757,7 @@ def train(
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
     global_batch_sizes: Sequence[int],
+    on_optimizer_step: Callable[[], None] | None = None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
 
@@ -868,6 +883,7 @@ def train(
             num_microbatches[step_id],
             global_batch_sizes[step_id],
             microbatch_pbar=microbatch_pbar,
+            on_optimizer_step=on_optimizer_step,
         )
 
         if step_id == 0:

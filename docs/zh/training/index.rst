@@ -7,6 +7,7 @@
    :maxdepth: 1
 
    ../advanced/policy-mismatch.md
+   ../advanced/npo.md
    ../advanced/parallelism-memory.md
    ../advanced/low-precision.md
    ../advanced/reproducibility.md

@@ -60,7 +60,9 @@ def validate_sample_metadata(metadata, args):
             expected = [max(0, sample["tokens"] - 1), int(args.num_layers), args.moe_router_topk]
             if routes["shape"] != expected or not np.issubdtype(np.dtype(routes["dtype"]), np.integer):
                 raise ValueError("Routed-experts shape/dtype does not match tokens and model")
-        if not getattr(args, "use_score_centering", False):
+        from slime.utils.score_centering import get_sampler_topk, needs_sampler_topk
+
+        if not needs_sampler_topk(args):
             continue
         top_p = getattr(args, "rollout_top_p", 1.0) < 1
         prefix = "rollout_top_p" if top_p else "rollout_topk"
@@ -82,5 +84,5 @@ def validate_sample_metadata(metadata, args):
                 or not np.issubdtype(np.dtype(offsets["dtype"]), np.integer)
             ):
                 raise ValueError("Sampler top-p offsets/shape mismatch")
-        elif ids["shape"] != [count, args.score_centering_top_k]:
+        elif ids["shape"] != [count, get_sampler_topk(args)]:
             raise ValueError("Sampler top-k shape mismatch")

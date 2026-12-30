@@ -185,7 +185,7 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         "return_logprob": True,
     }
 
-    from slime.utils.score_centering import score_centering_request
+    from slime.utils.score_centering import get_sampler_topk, needs_sampler_topk, score_centering_request
 
     payload.update(score_centering_request(args, sampling_params))
     if args.use_rollout_routing_replay:
@@ -223,9 +223,7 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
             payload,
             headers=headers,
             score_centering_top_k=(
-                (0 if args.rollout_top_p < 1 else args.score_centering_top_k)
-                if getattr(args, "use_score_centering", False)
-                else None
+                (0 if args.rollout_top_p < 1 else get_sampler_topk(args)) if needs_sampler_topk(args) else None
             ),
         )
         span.update(build_sglang_meta_trace_attrs(output["meta_info"]))
@@ -306,9 +304,10 @@ async def generate_and_rm(
 
     state = GenerateState(args)
 
-    if evaluation and getattr(args, "use_score_centering", False):
+    if evaluation and (getattr(args, "use_score_centering", False) or getattr(args, "use_npo", False)):
         args = copy.copy(args)
         args.use_score_centering = False
+        args.use_npo = False
 
     # Custom generation and sample hooks may return freshly constructed Samples.
     # Their task authorization and requested configuration belong to the input.

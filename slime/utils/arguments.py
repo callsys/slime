@@ -968,6 +968,34 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Number of sampler top logprobs retained when rollout-top-p=1; ignored for exact top-p centering.",
             )
             parser.add_argument(
+                "--use-npo",
+                action="store_true",
+                default=False,
+                help=(
+                    "Use Nesterov Policy Optimization (NPO, https://arxiv.org/abs/2612.41057): "
+                    "ratio-free Policy Mirror Descent with a moving Nesterov lookahead anchor "
+                    "and top-k + tail bucket partition statistics."
+                ),
+            )
+            parser.add_argument(
+                "--npo-beta",
+                type=float,
+                default=0.99,
+                help="Exponential moving average decay beta in (0, 1) for the NPO CPU FP32 slow average m.",
+            )
+            parser.add_argument(
+                "--npo-alpha",
+                type=float,
+                default=0.9,
+                help="Nesterov lookahead weight alpha in (0, 1) for the anchor phi = alpha * theta + (1 - alpha) * m.",
+            )
+            parser.add_argument(
+                "--npo-top-k",
+                type=int,
+                default=128,
+                help="Number of sampler top logprobs retained for NPO partition statistics.",
+            )
+            parser.add_argument(
                 "--ref-load",
                 type=str,
                 default=None,
@@ -1914,6 +1942,7 @@ def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
 
 
 def slime_validate_args(args):
+    from slime.utils.npo import validate_npo_args
     from slime.utils.ppo_utils import get_pg_loss_type
     from slime.utils.score_centering import validate_score_centering_args
 
@@ -1922,6 +1951,7 @@ def slime_validate_args(args):
         raise ValueError("--rollout-cleanup-timeout must be positive")
     get_pg_loss_type(args)
     validate_score_centering_args(args)
+    validate_npo_args(args)
     args.eval_datasets = _resolve_eval_datasets(args)
 
     if args.rollout_temperature <= 0:

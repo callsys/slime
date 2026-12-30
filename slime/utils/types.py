@@ -305,10 +305,14 @@ class Sample:
             log_probs = [0.0] * len(tokens)
 
         previous_response_length = self.response_length
-        if tokens and getattr(args, "use_score_centering", False) and getattr(args, "rollout_top_p", 1.0) == 1.0:
-            from .score_centering import extract_sampler_topk
+        if (
+            tokens
+            and (getattr(args, "use_score_centering", False) or getattr(args, "use_npo", False))
+            and getattr(args, "rollout_top_p", 1.0) == 1.0
+        ):
+            from .score_centering import extract_sampler_topk, get_sampler_topk
 
-            k = args.score_centering_top_k
+            k = get_sampler_topk(args)
             for key in ("rollout_topk_token_ids", "rollout_topk_log_probs"):
                 value = getattr(self, key)
                 if isinstance(value, TensorRef):
