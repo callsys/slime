@@ -990,6 +990,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Nesterov lookahead weight alpha in (0, 1) for the anchor phi = alpha * theta + (1 - alpha) * m.",
             )
             parser.add_argument(
+                "--npo-anchor-mode",
+                type=str,
+                default="param",
+                choices=["param", "dist"],
+                help=(
+                    "NPO anchor interpolation mode: 'param' (default, parameter-space phi) "
+                    "or 'dist' (distribution-space geometric interpolation between policy and slow-average log-probs)."
+                ),
+            )
+            parser.add_argument(
                 "--npo-top-k",
                 type=int,
                 default=128,

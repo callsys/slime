@@ -179,6 +179,39 @@ def anchor_weights(
                     local.copy_(saved[name])
 
 
+def blend_anchor_stats(
+    policy_stats: dict[str, torch.Tensor | list[torch.Tensor]],
+    slow_stats: dict[str, torch.Tensor | list[torch.Tensor]],
+    alpha: float,
+    keys: tuple[str, ...] = (
+        "log_probs",
+        "kl",
+        "head_log_probs",
+        "tail_log_prob",
+        "npo_anchor_log_probs",
+        "npo_anchor_kl",
+        "npo_anchor_head_log_probs",
+        "npo_anchor_tail_log_prob",
+    ),
+) -> dict[str, torch.Tensor | list[torch.Tensor]]:
+    """Geometric interpolation on the sampler partition ``{top-k, tail}`` in FP64."""
+    for key in keys:
+        if (key in policy_stats) != (key in slow_stats):
+            raise KeyError(f"Asymmetric NPO anchor key {key!r}: policy={key in policy_stats}, slow={key in slow_stats}.")
+    out = dict(slow_stats)
+    for key in keys:
+        if key in policy_stats:
+            p_val, s_val = policy_stats[key], slow_stats[key]
+            if isinstance(p_val, list) and isinstance(s_val, list):
+                out[key] = [
+                    (alpha * a.double() + (1.0 - alpha) * b.double()).to(dtype=b.dtype)
+                    for a, b in zip(p_val, s_val, strict=True)
+                ]
+            else:
+                out[key] = (alpha * p_val.double() + (1.0 - alpha) * s_val.double()).to(dtype=s_val.dtype)
+    return out
+
+
 def validate_no_dropout(module: torch.nn.Module | Iterable[torch.nn.Module]) -> None:
     """The policy (train mode) and the anchor (eval mode) must be the same function of their weights."""
     modules = [module] if isinstance(module, torch.nn.Module) else list(module)
@@ -205,6 +238,9 @@ def validate_npo_args(args) -> None:
     alpha = getattr(args, "npo_alpha", 0.9)
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"--npo-alpha must be in (0, 1), got {alpha}.")
+    anchor_mode = getattr(args, "npo_anchor_mode", "param")
+    if anchor_mode not in ("param", "dist"):
+        raise ValueError(f"--npo-anchor-mode must be 'param' or 'dist', got {anchor_mode!r}.")
     if getattr(args, "npo_top_k", 128) < 1:
         raise ValueError("--npo-top-k must be positive.")
     if getattr(args, "rollout_top_p", 1.0) != 1.0:

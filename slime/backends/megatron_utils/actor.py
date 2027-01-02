@@ -25,6 +25,7 @@ from slime.utils.memory_utils import clear_memory, print_memory, reset_cuda_stac
 from slime.utils.misc import Box
 from slime.utils.model_config import load_hf_config
 from slime.utils.npo import anchor_weights as npo_anchor_weights
+from slime.utils.npo import blend_anchor_stats as npo_blend_anchor_stats
 from slime.utils.npo import init_slow_average as npo_init_slow_average
 from slime.utils.npo import load_slow_average as npo_load_slow_average
 from slime.utils.npo import save_slow_average as npo_save_slow_average
@@ -508,21 +509,32 @@ class MegatronTrainRayActor(TrainRayActor):
                 if getattr(self.args, "use_npo", False):
                     assert self._npo_slow_average is not None
                     param_source = lambda: named_params_and_buffers(self.args, self.model)  # noqa: E731
-                    with timer("npo_anchor_forward"), npo_anchor_weights(
-                        param_source, self._npo_slow_average, self.args.npo_alpha
-                    ):
-                        rollout_data.update(
-                            forward_only(
-                                get_npo_anchor_stats,
-                                self.args,
-                                self.model,
-                                data_iterator,
-                                num_microbatches,
-                                store_prefix="",
-                                use_rollout_top_p_replay=False,
-                                extra_batch_keys=("rollout_topk_token_ids", "rollout_topk_log_probs"),
-                            )
+                    anchor_mode = getattr(self.args, "npo_anchor_mode", "param")
+
+                    def _capture_anchor():
+                        return forward_only(
+                            get_npo_anchor_stats,
+                            self.args,
+                            self.model,
+                            data_iterator,
+                            num_microbatches,
+                            store_prefix="",
+                            use_rollout_top_p_replay=False,
+                            extra_batch_keys=("rollout_topk_token_ids", "rollout_topk_log_probs"),
                         )
+
+                    with timer("npo_anchor_forward"):
+                        if anchor_mode == "dist":
+                            policy_anchor = _capture_anchor()
+                            with npo_anchor_weights(param_source, self._npo_slow_average, 0.0):
+                                slow_anchor = _capture_anchor()
+                            rollout_data.update(
+                                npo_blend_anchor_stats(policy_anchor, slow_anchor, self.args.npo_alpha)
+                            )
+                            del policy_anchor, slow_anchor
+                        else:
+                            with npo_anchor_weights(param_source, self._npo_slow_average, self.args.npo_alpha):
+                                rollout_data.update(_capture_anchor())
                 can_reuse_log_probs_in_loss = (
                     len(num_microbatches) == 1
                     and self.args.loss_type == "policy_loss"

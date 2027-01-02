@@ -443,3 +443,100 @@ def test_tp_shard_boundary_head_ids_and_backward_scaling(monkeypatch):
         tp_grads.append(g)
 
     torch.testing.assert_close(torch.cat(tp_grads, dim=-1), ref_grad, atol=1e-6, rtol=1e-6)
+
+
+def test_npo_anchor_mode_validation():
+    args = _npo_args()
+    npo.validate_npo_args(args)
+    args.npo_anchor_mode = "dist"
+    npo.validate_npo_args(args)
+    args.npo_anchor_mode = "invalid"
+    with pytest.raises(ValueError, match="npo-anchor-mode"):
+        npo.validate_npo_args(args)
+
+
+def test_blend_anchor_stats_matches_param_interpolation_first_order():
+    torch.manual_seed(42)
+    alpha = 0.9
+    eps = 1e-4
+    x = torch.randn(6, 8, dtype=torch.float64)
+    w_m = torch.randn(8, VOCAB, dtype=torch.float64)
+    w_theta = w_m + eps * torch.randn_like(w_m)
+    w_phi = alpha * w_theta + (1.0 - alpha) * w_m
+
+    ids, log_mu = _sampler_head(torch.randn(6, VOCAB, dtype=torch.float64))
+    sampled = torch.randint(0, VOCAB, (6,))
+    adv = torch.randn(6, dtype=torch.float64)
+
+    a_param = npo.partition_statistics(x @ w_phi, ids, log_mu, sampled)
+    w_p1 = w_theta.clone().requires_grad_(True)
+    s_param = npo.partition_statistics(
+        x @ w_p1, ids, log_mu, sampled,
+        anchor_head_log_probs=a_param["head_log_probs"],
+        anchor_tail_log_prob=a_param["tail_log_prob"],
+    )
+    loss_param, _ = npo.compute_npo_token_loss(
+        s_param["log_probs"], a_param["log_probs"], s_param["kl"], a_param["kl"], s_param["var"], adv
+    )
+    (grad_param,) = torch.autograd.grad(loss_param.mean(), w_p1)
+
+    a_dist = npo.blend_anchor_stats(
+        npo.partition_statistics(x @ w_theta, ids, log_mu, sampled),
+        npo.partition_statistics(x @ w_m, ids, log_mu, sampled),
+        alpha,
+    )
+    w_p2 = w_theta.clone().requires_grad_(True)
+    s_dist = npo.partition_statistics(
+        x @ w_p2, ids, log_mu, sampled,
+        anchor_head_log_probs=a_dist["head_log_probs"],
+        anchor_tail_log_prob=a_dist["tail_log_prob"],
+    )
+    loss_dist, _ = npo.compute_npo_token_loss(
+        s_dist["log_probs"], a_dist["log_probs"], s_dist["kl"], a_dist["kl"], s_dist["var"], adv
+    )
+    (grad_dist,) = torch.autograd.grad(loss_dist.mean(), w_p2)
+
+    assert torch.allclose(loss_dist, loss_param, rtol=1e-3, atol=1e-8)
+    assert torch.allclose(s_dist["var"], s_param["var"], rtol=1e-2, atol=1e-12)
+    assert torch.allclose(grad_dist, grad_param, rtol=1e-4, atol=1e-7)
+    assert npo.blend_anchor_stats({}, {}, alpha) == {}
+    with pytest.raises(KeyError):
+        npo.blend_anchor_stats({"log_probs": s_dist["log_probs"]}, {}, alpha)
+
+
+def test_blend_anchor_stats_avoids_bf16_underflow():
+    torch.manual_seed(7)
+    alpha = 0.9
+    x = torch.randn(16, 32, dtype=torch.bfloat16)
+    w_m = torch.randn(32, VOCAB, dtype=torch.float32)
+    w_theta = (w_m + 5e-3 * torch.randn_like(w_m)).to(torch.bfloat16)
+    w_m_bf16 = w_m.to(torch.bfloat16)
+    w_phi_bf16 = (alpha * w_theta.float() + (1.0 - alpha) * w_m_bf16.float()).to(torch.bfloat16)
+    w_phi_fp64 = alpha * w_theta.double() + (1.0 - alpha) * w_m_bf16.double()
+
+    ids, log_mu = _sampler_head(torch.randn(16, VOCAB, dtype=torch.float32))
+    sampled = torch.randint(0, VOCAB, (16,))
+
+    a_ref = npo.partition_statistics(x.double() @ w_phi_fp64, ids, log_mu, sampled)
+    s_ref = npo.partition_statistics(
+        x.double() @ w_theta.double(), ids, log_mu, sampled,
+        anchor_head_log_probs=a_ref["head_log_probs"],
+        anchor_tail_log_prob=a_ref["tail_log_prob"],
+    )
+    a_param = npo.partition_statistics(x @ w_phi_bf16, ids, log_mu, sampled)
+    s_param = npo.partition_statistics(
+        x @ w_theta, ids, log_mu, sampled,
+        anchor_head_log_probs=a_param["head_log_probs"],
+        anchor_tail_log_prob=a_param["tail_log_prob"],
+    )
+    a_dist = npo.blend_anchor_stats(
+        npo.partition_statistics(x @ w_theta, ids, log_mu, sampled),
+        npo.partition_statistics(x @ w_m_bf16, ids, log_mu, sampled),
+        alpha,
+    )
+    s_dist = npo.partition_statistics(
+        x @ w_theta, ids, log_mu, sampled,
+        anchor_head_log_probs=a_dist["head_log_probs"],
+        anchor_tail_log_prob=a_dist["tail_log_prob"],
+    )
+    assert (s_dist["var"].mean() - s_ref["var"].mean()).abs() < (s_param["var"].mean() - s_ref["var"].mean()).abs() * 0.25
